@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `gpu-wait`: queue batch jobs across repositories until enough VRAM and RAM are free. The
+  command gets `GPU_WAIT_HELD` and `GPU_WAIT_NAME`; a nested `gpu-wait` on the held lock runs
+  directly instead of deadlocking.
+- `clients/`: `ReleaseGate` (Python and TypeScript) for the release contract, and
+  `require_gpu_wait` (Python) for batch jobs.
+
 ## v0.1.0 (2026-11-25)
 
 First public release.

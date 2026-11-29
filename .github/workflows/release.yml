@@ -15,6 +15,9 @@ jobs:
         with:
           go-version-file: proxy/go.mod
           cache: false  # no dependencies, so no go.sum to key a cache on
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - run: make test dist VERSION=${{ github.ref_name }}
       - run: >-
           gh release create "${{ github.ref_name }}" dist/*.tar.gz dist/SHA256SUMS

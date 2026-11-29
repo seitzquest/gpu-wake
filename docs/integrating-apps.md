@@ -94,6 +94,25 @@ Before an idle suspend, `gpu-wake-idle` also requests each URL in `UNLOAD_URLS`.
 the NVIDIA driver copies VRAM in use to disk during suspend, which makes suspending slower. For
 llama-swap, the URL is its `/unload` endpoint.
 
+[`clients/`](../clients/README.md) has a small `ReleaseGate` for Python and TypeScript that
+implements this side of the contract: it refuses a release while work is in flight and new work
+while a release runs, both as 409.
+
+## Queueing batch jobs
+
+`gpu-wait` runs batch jobs (evaluations, training, benchmarks) one at a time, across
+repositories, and only once enough VRAM and RAM are free:
+
+```bash
+gpu-wait --need-mib 12000 --need-ram-mib 4096 --name eval -- python -m eval.run
+gpu-wait status    # free VRAM, the job holding the lock, and the queue
+```
+
+The command runs with `GPU_WAIT_HELD` set to the lock path and `GPU_WAIT_NAME` to its label. A
+nested `gpu-wait` on the same lock runs its command directly instead of waiting for itself.
+Python jobs can call `require_gpu_wait()` from [`clients/`](../clients/README.md) to fail fast
+when someone starts them without `gpu-wait`.
+
 ## Giving one job the whole GPU
 
 `gpu-exclusive` wraps a command that needs all of the GPU:

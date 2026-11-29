@@ -13,6 +13,9 @@ jobs:
         with:
           go-version-file: proxy/go.mod
           cache: false  # no dependencies, so no go.sum to key a cache on
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
       - run: make lint test
       - run: make dist

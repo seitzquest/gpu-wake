@@ -14,6 +14,8 @@ test:
 	cd proxy && go vet ./... && go test -race ./...
 	host/test/idle_test.sh
 	host/test/wait_test.sh
+	cd clients/python && PYTHONPATH=src python3 -m unittest discover -s tests -q
+	node --test clients/typescript/*.test.ts
 
 lint:
 	test -z "$$(gofmt -l proxy)" || { gofmt -l proxy; exit 1; }

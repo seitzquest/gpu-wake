@@ -1,0 +1,15 @@
+[project]
+name = "gpu-wake-client"
+version = "0.2.0"
+description = "Helpers for apps and jobs that share a GPU through gpu-wake: the release gate and the gpu-wait guard"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gpu_wake_client"]

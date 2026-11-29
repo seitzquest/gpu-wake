@@ -47,6 +47,8 @@ about 10 MB of memory.
 - **Host scripts and systemd units**, for the GPU machine: idle suspend, `stay-awake`,
   `gpu-exclusive`, `gpu-guard`, your own keep-awake checks, respect for scheduled jobs, and a
   sleep hook that keeps Wake-on-LAN armed.
+- **`gpu-wait`**, to queue batch jobs from several repositories for the GPU, and small
+  [client helpers](clients/README.md) for apps and jobs.
 
 ## Requirements
 
