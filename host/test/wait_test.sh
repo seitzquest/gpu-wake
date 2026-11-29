@@ -91,8 +91,18 @@ check "flock_serialization" "first,second," "$order"
 
 # 7. status output shows vram, ram, holder, queue
 status_out=$(FAKE_USED_MIB=1000 MEMINFO_FILE="$tmp/meminfo" "$gw" status --lock "$LOCK" --need-mib 20000 --need-ram-mib 4096)
-echo "$status_out" | grep -q "vram: available=23564MiB" && check "status_vram" 0 0 || check "status_vram" 0 1
-echo "$status_out" | grep -q "ram: available=10000MiB" && check "status_ram" 0 0 || check "status_ram" 0 1
+if echo "$status_out" | grep -q "vram: available=23564MiB"; then check "status_vram" 0 0; else check "status_vram" 0 1; fi
+if echo "$status_out" | grep -q "ram: available=10000MiB"; then check "status_ram" 0 0; else check "status_ram" 0 1; fi
+
+# 8. CMD learns that it holds the lock
+# shellcheck disable=SC2016  # expanded by the inner shell, on purpose
+held=$(FAKE_USED_MIB=1000 "$gw" --lock "$LOCK" --name envjob --quiet -- sh -c 'echo "$GPU_WAIT_HELD|$GPU_WAIT_NAME"')
+check "cmd_env" "$LOCK|envjob" "$held"
+
+# 9. A nested gpu-wait on the held lock runs directly instead of deadlocking
+nested=$(FAKE_USED_MIB=1000 timeout 10 "$gw" --lock "$LOCK" --name outer --quiet -- \
+  "$gw" --lock "$LOCK" --name inner --quiet -- echo nested-ok)
+check "nested_reentrant" "nested-ok" "$nested"
 
 echo "wait_test: ${pass} passed, ${fail} failed"
 (( fail == 0 ))

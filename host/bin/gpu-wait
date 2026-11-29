@@ -16,6 +16,9 @@
 #   --status-file FILE  Read available_mib from gpu-guard status.json instead of nvidia-smi
 #   -q, --quiet         Suppress waiting log lines on stderr
 #   -h, --help          Show this help
+#
+# CMD runs with GPU_WAIT_HELD=<lock path> and GPU_WAIT_NAME=<label>, so jobs can check that they
+# hold the lock. A nested gpu-wait on the lock its caller already holds runs CMD directly.
 set -uo pipefail
 
 EXCLUSIVE_UNITS="" STATUS_NEED_MIB="" STATUS_NEED_RAM_MIB="" STATUS_FREEABLE_UNITS="" EXCLUSIVE_NEED_MIB="" AGENT_NEED_MIB=""
@@ -42,7 +45,7 @@ QUIET=0
 MODE="wait"
 
 usage() {
-  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 log() {
@@ -189,10 +192,20 @@ if [[ -z $NAME ]]; then
   fi
 fi
 
+# Already inside a job that holds this lock: waiting again would deadlock on our own lock.
+if [[ ${GPU_WAIT_HELD:-} == "$LOCK" ]]; then
+  log "lock already held by the calling job; running '$NAME' directly"
+  if (( $# )); then
+    exec "$@"
+  fi
+  exit 0
+fi
+
 START_TS=$(date +%s)
 TICKET="$QUEUE_DIR/${START_TS}_$$"
 HAVE_HOLDER=0
 
+# shellcheck disable=SC2329  # invoked from the traps below
 cleanup() {
   rm -f "$TICKET"
   if (( HAVE_HOLDER )); then
@@ -261,6 +274,7 @@ if (( NEED_MIB > 0 || NEED_RAM_MIB > 0 )); then
 fi
 
 if (( $# )); then
+  export GPU_WAIT_HELD="$LOCK" GPU_WAIT_NAME="$NAME"
   "$@" &
   child=$!
   trap 'kill -TERM "$child" 2>/dev/null; cleanup' INT TERM HUP
