@@ -13,6 +13,7 @@ build:
 test:
 	cd proxy && go vet ./... && go test -race ./...
 	host/test/idle_test.sh
+	host/test/wait_test.sh
 
 lint:
 	test -z "$$(gofmt -l proxy)" || { gofmt -l proxy; exit 1; }

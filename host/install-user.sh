@@ -7,7 +7,8 @@ cd "$(dirname "$0")"
 install -D -m 0755 bin/gpu-guard "$HOME/.local/bin/gpu-guard"
 # User copy of gpu-exclusive for user services such as llama-swap (updates need no sudo).
 install -D -m 0755 bin/gpu-exclusive "$HOME/.local/bin/gpu-exclusive"
-mkdir -p "$HOME/.local/state/gpu-guard"
+install -D -m 0755 bin/gpu-wait "$HOME/.local/bin/gpu-wait"
+mkdir -p "$HOME/.local/state/gpu-guard" "$HOME/.local/state/gpu-wait"
 install -D -m 0644 systemd/gpu-guard.service systemd/gpu-guard.timer -t "$HOME/.config/systemd/user/"
 systemctl --user daemon-reload
 systemctl --user enable --now gpu-guard.timer

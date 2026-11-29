@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# Wait for GPU VRAM and serialize cross-repository GPU jobs with flock.
+#
+# Usage:
+#   gpu-wait [OPTIONS] -- CMD [ARGS...]   # wait for lock + VRAM, run CMD while holding lock
+#   gpu-wait [OPTIONS]                    # gate mode: wait for lock + VRAM, then exit 0
+#   gpu-wait status [--lock FILE]         # show VRAM, current lock holder, and waiting queue
+#
+# Options:
+#   --need-mib N        Required available VRAM in MiB (default: STATUS_NEED_MIB / EXCLUSIVE_NEED_MIB / 0)
+#   --need-ram-mib N    Required available host RAM in MiB via /proc/meminfo MemAvailable (default: 0)
+#   --poll SECONDS      Resource polling interval in seconds (default: 15)
+#   --timeout SECONDS   Max total wait in seconds (0 = wait forever; exits 124 on timeout)
+#   --lock FILE         Shared flock path (default: $GPU_WAIT_LOCK or ~/.local/state/gpu-wait/gpu.lock)
+#   --name LABEL        Job label shown in `gpu-wait status` (default: basename of CMD or "waiter")
+#   --status-file FILE  Read available_mib from gpu-guard status.json instead of nvidia-smi
+#   -q, --quiet         Suppress waiting log lines on stderr
+#   -h, --help          Show this help
+set -uo pipefail
+
+EXCLUSIVE_UNITS="" STATUS_NEED_MIB="" STATUS_NEED_RAM_MIB="" STATUS_FREEABLE_UNITS="" EXCLUSIVE_NEED_MIB="" AGENT_NEED_MIB=""
+CONF=${GPU_WAKE_CONF:-/etc/gpu-wake/host.conf}
+[[ -r $CONF ]] || CONF=/etc/gpu-wake/pc.conf
+# shellcheck source=/dev/null
+[[ -r $CONF ]] && . "$CONF"
+STATUS_NEED_MIB=${STATUS_NEED_MIB:-$AGENT_NEED_MIB}
+STATUS_FREEABLE_UNITS=${STATUS_FREEABLE_UNITS:-$EXCLUSIVE_UNITS}
+
+DEFAULT_LOCK=${GPU_WAIT_LOCK:-$HOME/.local/state/gpu-wait/gpu.lock}
+LOCK=$DEFAULT_LOCK
+NEED_MIB=${STATUS_NEED_MIB:-${EXCLUSIVE_NEED_MIB:-0}}
+NEED_RAM_MIB=${STATUS_NEED_RAM_MIB:-0}
+POLL=15
+TIMEOUT=0
+NAME=""
+STATUS_FILE=""
+MEMINFO_FILE=${MEMINFO_FILE:-/proc/meminfo}
+AVAIL_MIB=0
+FREE_MIB=0
+AVAIL_RAM_MIB=0
+QUIET=0
+MODE="wait"
+
+usage() {
+  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+log() {
+  (( QUIET )) && return 0
+  echo "gpu-wait: $*" >&2
+}
+
+if [[ ${1:-} == "status" ]]; then
+  MODE="status"
+  shift
+fi
+
+while (( $# )); do
+  case "$1" in
+    --need-mib) NEED_MIB=${2:?missing value for --need-mib}; shift 2 ;;
+    --need-ram-mib) NEED_RAM_MIB=${2:?missing value for --need-ram-mib}; shift 2 ;;
+    --poll) POLL=${2:?missing value for --poll}; shift 2 ;;
+    --timeout) TIMEOUT=${2:?missing value for --timeout}; shift 2 ;;
+    --lock) LOCK=${2:?missing value for --lock}; shift 2 ;;
+    --name) NAME=${2:?missing value for --name}; shift 2 ;;
+    --status-file) STATUS_FILE=${2:?missing value for --status-file}; shift 2 ;;
+    -q|--quiet) QUIET=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "gpu-wait: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+[[ $NEED_MIB =~ ^[0-9]+$ ]] || { echo "gpu-wait: invalid --need-mib: $NEED_MIB" >&2; exit 2; }
+[[ $NEED_RAM_MIB =~ ^[0-9]+$ ]] || { echo "gpu-wait: invalid --need-ram-mib: $NEED_RAM_MIB" >&2; exit 2; }
+[[ $POLL =~ ^[0-9]+$ && $POLL -ge 1 ]] || { echo "gpu-wait: invalid --poll: $POLL" >&2; exit 2; }
+[[ $TIMEOUT =~ ^[0-9]+$ ]] || { echo "gpu-wait: invalid --timeout: $TIMEOUT" >&2; exit 2; }
+
+STATE_DIR=$(dirname "$LOCK")
+QUEUE_DIR="$STATE_DIR/queue"
+HOLDER_FILE="$STATE_DIR/holder.json"
+mkdir -p "$QUEUE_DIR"
+
+# Compute available VRAM in MiB (free + freeable services, or from gpu-guard status.json).
+# Sets global AVAIL_MIB and FREE_MIB; returns 1 if unavailable/unreadable.
+read_vram() {
+  AVAIL_MIB=0
+  FREE_MIB=0
+  if [[ -n $STATUS_FILE ]]; then
+    [[ -r $STATUS_FILE ]] || return 1
+    local content checked now
+    content=$(cat "$STATUS_FILE" 2>/dev/null || true)
+    if [[ $content =~ \"available_mib\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      AVAIL_MIB=${BASH_REMATCH[1]}
+    else
+      return 1
+    fi
+    if [[ $content =~ \"free_mib\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      FREE_MIB=${BASH_REMATCH[1]}
+    fi
+    if [[ $content =~ \"checked\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
+      checked=${BASH_REMATCH[1]}
+      now=$(date +%s)
+      if (( now - checked > 120 )); then
+        return 1
+      fi
+    fi
+    return 0
+  fi
+
+  local total used procs freeable unit pid mem
+  read -r total used < <(nvidia-smi --query-gpu=memory.total,memory.used --format=csv,noheader,nounits 2>/dev/null | tr -d ',' | head -1)
+  [[ $total =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || return 1
+  FREE_MIB=$(( total - used ))
+  freeable=0
+  if [[ -n $STATUS_FREEABLE_UNITS ]]; then
+    procs=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null | tr -d ' ' || true)
+    while IFS=, read -r pid mem; do
+      [[ $pid =~ ^[0-9]+$ && $mem =~ ^[0-9]+$ ]] || continue
+      for unit in $STATUS_FREEABLE_UNITS; do
+        grep -q "/$unit.service" "/proc/$pid/cgroup" 2>/dev/null && freeable=$(( freeable + mem ))
+      done
+    done <<<"$procs"
+  fi
+  AVAIL_MIB=$(( FREE_MIB + freeable ))
+  return 0
+}
+
+# Read available host RAM in MiB from MemAvailable in /proc/meminfo.
+# Sets global AVAIL_RAM_MIB; returns 1 if unreadable.
+read_ram() {
+  AVAIL_RAM_MIB=0
+  [[ -r $MEMINFO_FILE ]] || return 1
+  local kb
+  kb=$(awk '/^MemAvailable:/ {print $2; exit}' "$MEMINFO_FILE" 2>/dev/null || true)
+  [[ $kb =~ ^[0-9]+$ ]] || return 1
+  AVAIL_RAM_MIB=$(( kb / 1024 ))
+  return 0
+}
+
+if [[ $MODE == "status" ]]; then
+  if read_vram; then
+    echo "vram: available=${AVAIL_MIB}MiB free=${FREE_MIB}MiB need=${NEED_MIB}MiB"
+  else
+    echo "vram: unknown (need=${NEED_MIB}MiB)"
+  fi
+  if read_ram; then
+    echo "ram: available=${AVAIL_RAM_MIB}MiB need=${NEED_RAM_MIB}MiB"
+  else
+    echo "ram: unknown (need=${NEED_RAM_MIB}MiB)"
+  fi
+  if [[ -r $HOLDER_FILE ]]; then
+    holder_raw=$(cat "$HOLDER_FILE" 2>/dev/null || true)
+    holder_pid=""
+    [[ $holder_raw =~ \"pid\"[[:space:]]*:[[:space:]]*([0-9]+) ]] && holder_pid=${BASH_REMATCH[1]}
+    if [[ -n $holder_pid ]] && kill -0 "$holder_pid" 2>/dev/null; then
+      echo "holder: $holder_raw"
+    else
+      rm -f "$HOLDER_FILE"
+      echo "holder: none"
+    fi
+  else
+    echo "holder: none"
+  fi
+  echo "queue:"
+  found_q=0
+  for qf in "$QUEUE_DIR"/*; do
+    [[ -e $qf ]] || continue
+    qraw=$(cat "$qf" 2>/dev/null || true)
+    qpid=""
+    [[ $qraw =~ pid=([0-9]+) ]] && qpid=${BASH_REMATCH[1]}
+    if [[ -n $qpid ]] && ! kill -0 "$qpid" 2>/dev/null; then
+      rm -f "$qf"
+      continue
+    fi
+    echo "  - $qraw"
+    found_q=1
+  done
+  (( found_q )) || echo "  (empty)"
+  exit 0
+fi
+
+if [[ -z $NAME ]]; then
+  if (( $# )); then
+    NAME=$(basename "$1")
+  else
+    NAME="waiter"
+  fi
+fi
+
+START_TS=$(date +%s)
+TICKET="$QUEUE_DIR/${START_TS}_$$"
+HAVE_HOLDER=0
+
+cleanup() {
+  rm -f "$TICKET"
+  if (( HAVE_HOLDER )); then
+    rm -f "$HOLDER_FILE"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+printf 'pid=%d name=%s need_mib=%d need_ram_mib=%d queued=%d\n' "$$" "$NAME" "$NEED_MIB" "$NEED_RAM_MIB" "$START_TS" >"$TICKET"
+
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  log "waiting for GPU lock ($LOCK) as '$NAME' (pid $$)..."
+  if (( TIMEOUT > 0 )); then
+    if ! flock -w "$TIMEOUT" 9; then
+      log "timed out after ${TIMEOUT}s waiting for GPU lock"
+      exit 124
+    fi
+  else
+    flock 9
+  fi
+fi
+
+rm -f "$TICKET"
+HAVE_HOLDER=1
+printf '{"pid":%d,"name":"%s","need_mib":%d,"need_ram_mib":%d,"started":%d}\n' \
+  "$$" "${NAME//\"/}" "$NEED_MIB" "$NEED_RAM_MIB" "$(date +%s)" >"$HOLDER_FILE"
+
+if (( NEED_MIB > 0 || NEED_RAM_MIB > 0 )); then
+  waited_logged=0
+  while true; do
+    vram_ready=1
+    ram_ready=1
+    if (( NEED_MIB > 0 )); then
+      if ! read_vram || (( AVAIL_MIB < NEED_MIB )); then
+        vram_ready=0
+      fi
+    fi
+    if (( NEED_RAM_MIB > 0 )); then
+      if ! read_ram || (( AVAIL_RAM_MIB < NEED_RAM_MIB )); then
+        ram_ready=0
+      fi
+    fi
+    if (( vram_ready && ram_ready )); then
+      (( waited_logged )) && log "resources ready (vram=${AVAIL_MIB}/${NEED_MIB} MiB, ram=${AVAIL_RAM_MIB}/${NEED_RAM_MIB} MiB)"
+      break
+    fi
+    now=$(date +%s)
+    elapsed=$(( now - START_TS ))
+    if (( TIMEOUT > 0 && elapsed >= TIMEOUT )); then
+      log "timed out after ${elapsed}s (vram=${AVAIL_MIB}/${NEED_MIB} MiB, ram=${AVAIL_RAM_MIB}/${NEED_RAM_MIB} MiB)"
+      exit 124
+    fi
+    if (( ! waited_logged )); then
+      log "waiting for resources (vram=${AVAIL_MIB}/${NEED_MIB} MiB, ram=${AVAIL_RAM_MIB}/${NEED_RAM_MIB} MiB, polling every ${POLL}s)..."
+      waited_logged=1
+    fi
+    sleep_s=$POLL
+    if (( TIMEOUT > 0 )); then
+      rem=$(( TIMEOUT - elapsed ))
+      (( rem < sleep_s )) && sleep_s=$rem
+      (( sleep_s < 1 )) && sleep_s=1
+    fi
+    sleep "$sleep_s"
+  done
+fi
+
+if (( $# )); then
+  "$@" &
+  child=$!
+  trap 'kill -TERM "$child" 2>/dev/null; cleanup' INT TERM HUP
+  wait "$child"
+  rc=$?
+  exit "$rc"
+fi
+
+exit 0
