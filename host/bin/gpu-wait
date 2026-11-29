@@ -212,7 +212,9 @@ cleanup() {
     rm -f "$HOLDER_FILE"
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 printf 'pid=%d name=%s need_mib=%d need_ram_mib=%d queued=%d\n' "$$" "$NAME" "$NEED_MIB" "$NEED_RAM_MIB" "$START_TS" >"$TICKET"
 
@@ -269,7 +271,8 @@ if (( NEED_MIB > 0 || NEED_RAM_MIB > 0 )); then
       (( rem < sleep_s )) && sleep_s=$rem
       (( sleep_s < 1 )) && sleep_s=1
     fi
-    sleep "$sleep_s"
+    sleep "$sleep_s" &
+    wait $! 2>/dev/null || true
   done
 fi
 
