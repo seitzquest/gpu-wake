@@ -108,6 +108,17 @@ gpu-wait --need-mib 12000 --need-ram-mib 4096 --name eval -- python -m eval.run
 gpu-wait status    # free VRAM, the job holding the lock, and the queue
 ```
 
+A job starts only on VRAM that is actually free. Memory held by an idle service in
+`STATUS_FREEABLE_UNITS` is only releasable: once a job holds the lock, would fit after a release
+and has its RAM, `gpu-wait` asks for one (at most every `RELEASE_INTERVAL` seconds, default 120).
+It first calls each `RELEASE_URLS` endpoint with the release contract below (a busy app answers
+409 and keeps its memory), then each `UNLOAD_URLS` endpoint (llama-swap `/unload`, also derived
+from `LLAMA_SWAP_URL`) while GPU utilisation is at most `GPU_UTIL_THRESHOLD`, so a model in the
+middle of a request is not unloaded. Nothing is released while another job holds the memory a
+release would not free. `--no-release` only waits. The bearer token comes from
+`GPU_CONTROL_TOKEN` or the `GPU_CONTROL_TOKEN=` line of `GPU_CONTROL_TOKEN_FILE` (default
+`~/.config/gpu-wake/control.env`, the file the apps read it from).
+
 The command runs with `GPU_WAIT_HELD` set to the lock path and `GPU_WAIT_NAME` to its label. A
 nested `gpu-wait` on the same lock runs its command directly instead of waiting for itself.
 Python jobs can call `require_gpu_wait()` from [`clients/`](../clients/README.md) to fail fast

@@ -13,21 +13,37 @@
 #   --timeout SECONDS   Max total wait in seconds (0 = wait forever; exits 124 on timeout)
 #   --lock FILE         Shared flock path (default: $GPU_WAIT_LOCK or ~/.local/state/gpu-wait/gpu.lock)
 #   --name LABEL        Job label shown in `gpu-wait status` (default: basename of CMD or "waiter")
-#   --status-file FILE  Read available_mib from gpu-guard status.json instead of nvidia-smi
+#   --status-file FILE  Read free_mib/available_mib from gpu-guard status.json instead of nvidia-smi
+#   --no-release        Only wait; never ask services to free their VRAM
 #   -q, --quiet         Suppress waiting log lines on stderr
 #   -h, --help          Show this help
+#
+# The job starts when VRAM is actually free. Memory held by STATUS_FREEABLE_UNITS counts only as
+# releasable: once gpu-wait holds the lock and the job would fit after a release, it asks for one
+# (at most every RELEASE_INTERVAL seconds): first each RELEASE_URLS endpoint (the release_path
+# contract: POST, bearer GPU_CONTROL_TOKEN, 409 = busy), then each UNLOAD_URLS endpoint
+# (llama-swap /unload) while GPU utilization is at most GPU_UTIL_THRESHOLD %.
 #
 # CMD runs with GPU_WAIT_HELD=<lock path> and GPU_WAIT_NAME=<label>, so jobs can check that they
 # hold the lock. A nested gpu-wait on the lock its caller already holds runs CMD directly.
 set -uo pipefail
 
 EXCLUSIVE_UNITS="" STATUS_NEED_MIB="" STATUS_NEED_RAM_MIB="" STATUS_FREEABLE_UNITS="" EXCLUSIVE_NEED_MIB="" AGENT_NEED_MIB=""
+RELEASE_URLS="" UNLOAD_URLS="" LLAMA_SWAP_URL="" GPU_UTIL_THRESHOLD=10 RELEASE_INTERVAL=120
+_token=${GPU_CONTROL_TOKEN:-} _token_file=${GPU_CONTROL_TOKEN_FILE:-}
+GPU_CONTROL_TOKEN_FILE=""
 CONF=${GPU_WAKE_CONF:-/etc/gpu-wake/host.conf}
 [[ -r $CONF ]] || CONF=/etc/gpu-wake/pc.conf
 # shellcheck source=/dev/null
 [[ -r $CONF ]] && . "$CONF"
 STATUS_NEED_MIB=${STATUS_NEED_MIB:-$AGENT_NEED_MIB}
 STATUS_FREEABLE_UNITS=${STATUS_FREEABLE_UNITS:-$EXCLUSIVE_UNITS}
+# LLAMA_SWAP_URL is the earlier name for one llama-swap unload URL (as in gpu-wake-idle).
+[[ -n $LLAMA_SWAP_URL && " $UNLOAD_URLS " != *" ${LLAMA_SWAP_URL%/}/unload "* ]] &&
+  UNLOAD_URLS+=" ${LLAMA_SWAP_URL%/}/unload"
+RELEASE_URLS=${GPU_WAIT_RELEASE_URLS-$RELEASE_URLS}
+UNLOAD_URLS=${GPU_WAIT_UNLOAD_URLS-$UNLOAD_URLS}
+GPU_CONTROL_TOKEN_FILE=${_token_file:-${GPU_CONTROL_TOKEN_FILE:-$HOME/.config/gpu-wake/control.env}}
 
 DEFAULT_LOCK=${GPU_WAIT_LOCK:-$HOME/.local/state/gpu-wait/gpu.lock}
 LOCK=$DEFAULT_LOCK
@@ -42,10 +58,11 @@ AVAIL_MIB=0
 FREE_MIB=0
 AVAIL_RAM_MIB=0
 QUIET=0
+RELEASE=1
 MODE="wait"
 
 usage() {
-  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 log() {
@@ -67,6 +84,7 @@ while (( $# )); do
     --lock) LOCK=${2:?missing value for --lock}; shift 2 ;;
     --name) NAME=${2:?missing value for --name}; shift 2 ;;
     --status-file) STATUS_FILE=${2:?missing value for --status-file}; shift 2 ;;
+    --no-release) RELEASE=0; shift ;;
     -q|--quiet) QUIET=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
@@ -85,8 +103,8 @@ QUEUE_DIR="$STATE_DIR/queue"
 HOLDER_FILE="$STATE_DIR/holder.json"
 mkdir -p "$QUEUE_DIR"
 
-# Compute available VRAM in MiB (free + freeable services, or from gpu-guard status.json).
-# Sets global AVAIL_MIB and FREE_MIB; returns 1 if unavailable/unreadable.
+# Read VRAM in MiB: FREE_MIB is free now, AVAIL_MIB adds what STATUS_FREEABLE_UNITS hold (or both
+# from gpu-guard status.json). Returns 1 if unavailable/unreadable.
 read_vram() {
   AVAIL_MIB=0
   FREE_MIB=0
@@ -101,6 +119,8 @@ read_vram() {
     fi
     if [[ $content =~ \"free_mib\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
       FREE_MIB=${BASH_REMATCH[1]}
+    else
+      FREE_MIB=$AVAIL_MIB  # older status files: no split
     fi
     if [[ $content =~ \"checked\"[[:space:]]*:[[:space:]]*([0-9]+) ]]; then
       checked=${BASH_REMATCH[1]}
@@ -130,6 +150,53 @@ read_vram() {
   return 0
 }
 
+gpu_util() {
+  local u
+  u=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' ')
+  [[ $u =~ ^[0-9]+$ ]] && echo "$u"
+}
+
+control_token() {
+  if [[ -n $_token ]]; then
+    printf '%s' "$_token"
+  elif [[ -r $GPU_CONTROL_TOKEN_FILE ]]; then
+    sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}GPU_CONTROL_TOKEN=//p' "$GPU_CONTROL_TOKEN_FILE" |
+      head -1 | tr -d "\"'"
+  fi
+}
+
+# Ask services to free VRAM until NEED_MIB is free; returns 0 once it is.
+release_vram() {
+  local url code token util
+  token=$(control_token)
+  for url in $RELEASE_URLS; do
+    code=$(curl -sS -m 30 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+      ${token:+-H "Authorization: Bearer $token"} --data '{}' "$url" 2>/dev/null)
+    case $code in
+      200) log "released VRAM via $url" ;;
+      409) log "release refused (busy): $url" ;;
+      *) log "release failed (HTTP ${code:-none}): $url" ;;
+    esac
+    sleep 3
+    read_vram && (( FREE_MIB >= NEED_MIB )) && return 0
+  done
+  for url in $UNLOAD_URLS; do
+    util=$(gpu_util)
+    if [[ -z $util ]] || (( util > GPU_UTIL_THRESHOLD )); then
+      log "not unloading via $url: GPU busy (${util:-?}% > ${GPU_UTIL_THRESHOLD}%)"
+      continue
+    fi
+    if curl -fsS -m 30 -o /dev/null "$url" 2>/dev/null; then
+      log "unloaded via $url"
+    else
+      log "unload failed: $url"
+    fi
+    sleep 3
+    read_vram && (( FREE_MIB >= NEED_MIB )) && return 0
+  done
+  return 1
+}
+
 # Read available host RAM in MiB from MemAvailable in /proc/meminfo.
 # Sets global AVAIL_RAM_MIB; returns 1 if unreadable.
 read_ram() {
@@ -144,7 +211,7 @@ read_ram() {
 
 if [[ $MODE == "status" ]]; then
   if read_vram; then
-    echo "vram: available=${AVAIL_MIB}MiB free=${FREE_MIB}MiB need=${NEED_MIB}MiB"
+    echo "vram: free=${FREE_MIB}MiB releasable=$(( AVAIL_MIB - FREE_MIB ))MiB need=${NEED_MIB}MiB"
   else
     echo "vram: unknown (need=${NEED_MIB}MiB)"
   fi
@@ -238,31 +305,39 @@ printf '{"pid":%d,"name":"%s","need_mib":%d,"need_ram_mib":%d,"started":%d}\n' \
 
 if (( NEED_MIB > 0 || NEED_RAM_MIB > 0 )); then
   waited_logged=0
+  last_release=0
   while true; do
     vram_ready=1
     ram_ready=1
-    if (( NEED_MIB > 0 )); then
-      if ! read_vram || (( AVAIL_MIB < NEED_MIB )); then
-        vram_ready=0
-      fi
-    fi
     if (( NEED_RAM_MIB > 0 )); then
       if ! read_ram || (( AVAIL_RAM_MIB < NEED_RAM_MIB )); then
         ram_ready=0
       fi
     fi
+    if (( NEED_MIB > 0 )); then
+      if ! read_vram || (( FREE_MIB < NEED_MIB )); then
+        vram_ready=0
+        # Release only when that would let the job start (not while another job holds the GPU).
+        now=$(date +%s)
+        if (( RELEASE && ram_ready && AVAIL_MIB >= NEED_MIB && now - last_release >= RELEASE_INTERVAL )) &&
+          [[ -n $RELEASE_URLS || -n $UNLOAD_URLS ]]; then
+          last_release=$now
+          release_vram && vram_ready=1
+        fi
+      fi
+    fi
     if (( vram_ready && ram_ready )); then
-      (( waited_logged )) && log "resources ready (vram=${AVAIL_MIB}/${NEED_MIB} MiB, ram=${AVAIL_RAM_MIB}/${NEED_RAM_MIB} MiB)"
+      (( waited_logged )) && log "resources ready (vram free=${FREE_MIB}/${NEED_MIB} MiB, ram=${AVAIL_RAM_MIB}/${NEED_RAM_MIB} MiB)"
       break
     fi
     now=$(date +%s)
     elapsed=$(( now - START_TS ))
     if (( TIMEOUT > 0 && elapsed >= TIMEOUT )); then
-      log "timed out after ${elapsed}s (vram=${AVAIL_MIB}/${NEED_MIB} MiB, ram=${AVAIL_RAM_MIB}/${NEED_RAM_MIB} MiB)"
+      log "timed out after ${elapsed}s (vram free=${FREE_MIB}/${NEED_MIB} MiB, ram=${AVAIL_RAM_MIB}/${NEED_RAM_MIB} MiB)"
       exit 124
     fi
     if (( ! waited_logged )); then
-      log "waiting for resources (vram=${AVAIL_MIB}/${NEED_MIB} MiB, ram=${AVAIL_RAM_MIB}/${NEED_RAM_MIB} MiB, polling every ${POLL}s)..."
+      log "waiting for resources (vram free=${FREE_MIB}/${NEED_MIB} MiB, releasable=$(( AVAIL_MIB - FREE_MIB )) MiB, ram=${AVAIL_RAM_MIB}/${NEED_RAM_MIB} MiB, polling every ${POLL}s)..."
       waited_logged=1
     fi
     sleep_s=$POLL

@@ -23,6 +23,9 @@ case "$*" in
   *query-compute-apps*)
     echo ""
     ;;
+  *utilization.gpu*)
+    echo "${FAKE_UTIL:-0}"
+    ;;
 esac
 EOF
 chmod +x "$tmp/bin/nvidia-smi"
@@ -91,7 +94,7 @@ check "flock_serialization" "first,second," "$order"
 
 # 7. status output shows vram, ram, holder, queue
 status_out=$(FAKE_USED_MIB=1000 MEMINFO_FILE="$tmp/meminfo" "$gw" status --lock "$LOCK" --need-mib 20000 --need-ram-mib 4096)
-if echo "$status_out" | grep -q "vram: available=23564MiB"; then check "status_vram" 0 0; else check "status_vram" 0 1; fi
+if echo "$status_out" | grep -q "vram: free=23564MiB releasable=0MiB"; then check "status_vram" 0 0; else check "status_vram" 0 1; fi
 if echo "$status_out" | grep -q "ram: available=10000MiB"; then check "status_ram" 0 0; else check "status_ram" 0 1; fi
 
 # 8. CMD learns that it holds the lock
@@ -103,6 +106,72 @@ check "cmd_env" "$LOCK|envjob" "$held"
 nested=$(FAKE_USED_MIB=1000 timeout 10 "$gw" --lock "$LOCK" --name outer --quiet -- \
   "$gw" --lock "$LOCK" --name inner --quiet -- echo nested-ok)
 check "nested_reentrant" "nested-ok" "$nested"
+
+# 10. Freeable (releasable) VRAM is not free: release it, or keep waiting.
+# A fake curl logs each call and, for a "200" answer, frees the VRAM in the status file.
+cat >"$tmp/bin/curl" <<'EOF2'
+#!/bin/sh
+echo "$*" >>"$FAKE_CURL_LOG"
+code=${FAKE_CURL_CODE:-200}
+case "$*" in *-w*) printf '%s' "$code" ;; esac
+if [ "$code" = 200 ]; then
+  printf '{"available":true,"available_mib":23000,"free_mib":23000,"checked":%d}\n' "$(date +%s)" >"$FAKE_STATUS"
+  exit 0
+fi
+case "$*" in *-f*) exit 22 ;; esac
+exit 0
+EOF2
+chmod +x "$tmp/bin/curl"
+export FAKE_CURL_LOG="$tmp/curl.log" FAKE_STATUS="$tmp/rel.json"
+held_status() {  # free_mib available_mib
+  printf '{"available":true,"available_mib":%d,"free_mib":%d,"checked":%d}\n' "$2" "$1" "$(date +%s)" >"$FAKE_STATUS"
+  : >"$FAKE_CURL_LOG"
+}
+calls() { grep -c "$1" "$FAKE_CURL_LOG"; }
+
+held_status 3000 23000
+GPU_WAIT_RELEASE_URLS="" GPU_WAIT_UNLOAD_URLS="" \
+  "$gw" --lock "$LOCK" --status-file "$FAKE_STATUS" --need-mib 20000 --poll 1 --timeout 2 --quiet
+check "releasable_is_not_free" 124 $?
+
+printf 'GPU_CONTROL_TOKEN="tok123"\n' >"$tmp/control.env"
+held_status 3000 23000
+GPU_CONTROL_TOKEN_FILE="$tmp/control.env" GPU_WAIT_RELEASE_URLS="http://app/api/gpu/release" \
+  GPU_WAIT_UNLOAD_URLS="http://swap/unload" \
+  "$gw" --lock "$LOCK" --status-file "$FAKE_STATUS" --need-mib 20000 --poll 1 --timeout 10 --quiet
+check "release_then_run" 0 $?
+check "release_posts_with_token" 1 "$(grep -c 'X POST.*Bearer tok123.*app/api/gpu/release' "$FAKE_CURL_LOG")"
+check "release_enough_skips_unload" 0 "$(calls swap/unload)"
+
+held_status 3000 23000
+FAKE_CURL_CODE=409 GPU_WAIT_RELEASE_URLS="http://app/api/gpu/release" GPU_WAIT_UNLOAD_URLS="" \
+  "$gw" --lock "$LOCK" --status-file "$FAKE_STATUS" --need-mib 20000 --poll 1 --timeout 2 --quiet
+check "release_refused_keeps_waiting" 124 $?
+
+held_status 3000 23000
+FAKE_UTIL=60 GPU_WAIT_RELEASE_URLS="" GPU_WAIT_UNLOAD_URLS="http://swap/unload" \
+  "$gw" --lock "$LOCK" --status-file "$FAKE_STATUS" --need-mib 20000 --poll 1 --timeout 2 --quiet
+check "busy_gpu_not_unloaded" "124 0" "$? $(calls swap/unload)"
+
+held_status 3000 23000
+FAKE_UTIL=0 GPU_WAIT_RELEASE_URLS="" GPU_WAIT_UNLOAD_URLS="http://swap/unload" \
+  "$gw" --lock "$LOCK" --status-file "$FAKE_STATUS" --need-mib 20000 --poll 1 --timeout 10 --quiet
+check "idle_gpu_unloaded" "0 1" "$? $(calls swap/unload)"
+
+held_status 3000 15000   # another job holds the rest: releasing would not let us start
+GPU_WAIT_RELEASE_URLS="http://app/api/gpu/release" GPU_WAIT_UNLOAD_URLS="http://swap/unload" \
+  "$gw" --lock "$LOCK" --status-file "$FAKE_STATUS" --need-mib 20000 --poll 1 --timeout 2 --quiet
+check "no_release_when_it_cannot_fit" "124 0" "$? $(grep -c . "$FAKE_CURL_LOG")"
+
+held_status 3000 23000
+GPU_WAIT_RELEASE_URLS="http://app/api/gpu/release" \
+  "$gw" --lock "$LOCK" --status-file "$FAKE_STATUS" --need-mib 20000 --no-release --poll 1 --timeout 2 --quiet
+check "no_release_flag" "124 0" "$? $(grep -c . "$FAKE_CURL_LOG")"
+
+held_status 3000 23000   # RAM short: do not release VRAM for a job that cannot start anyway
+MEMINFO_FILE="$tmp/meminfo_low" GPU_WAIT_RELEASE_URLS="http://app/api/gpu/release" \
+  "$gw" --lock "$LOCK" --status-file "$FAKE_STATUS" --need-mib 20000 --need-ram-mib 4096 --poll 1 --timeout 2 --quiet
+check "no_release_while_ram_short" "124 0" "$? $(grep -c . "$FAKE_CURL_LOG")"
 
 echo "wait_test: ${pass} passed, ${fail} failed"
 (( fail == 0 ))

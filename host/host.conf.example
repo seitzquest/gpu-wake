@@ -58,6 +58,10 @@ GPU_GUARDS=""
 # gpu-guard status file: whether a job needing this much VRAM could start now. Empty disables.
 STATUS_NEED_MIB=""
 
+# gpu-wait: app release_path endpoints (full URLs, space separated) to POST to when a queued job
+# needs their VRAM; UNLOAD_URLS above are also requested, while the GPU is idle.
+RELEASE_URLS=""
+
 # ---- LAN firewall (install.sh, only when ufw is active) ---------------------------------------
 
 # Only the proxy machine may reach these ports over the LAN. VPN access is unaffected.

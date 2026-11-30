@@ -5,6 +5,11 @@
 - `gpu-wait`: queue batch jobs across repositories until enough VRAM and RAM are free. The
   command gets `GPU_WAIT_HELD` and `GPU_WAIT_NAME`; a nested `gpu-wait` on the held lock runs
   directly instead of deadlocking.
+- `gpu-wait`: start jobs only on VRAM that is actually free. Memory of idle
+  `STATUS_FREEABLE_UNITS` used to count as available although nothing freed it, so jobs could
+  start and run out of memory next to a loaded model. Now a job that would fit after a release
+  asks for one: `RELEASE_URLS` (release contract, 409 respected), then `UNLOAD_URLS` while the
+  GPU is idle; `--no-release` opts out. `gpu-wait status` shows `free=` and `releasable=`.
 - `clients/`: `ReleaseGate` (Python and TypeScript) for the release contract, and
   `require_gpu_wait` (Python) for batch jobs.
 

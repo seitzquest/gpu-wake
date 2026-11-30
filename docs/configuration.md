@@ -76,17 +76,20 @@ read when `host.conf` does not exist. Changes apply at the next idle check.
 | Setting | Used by | Meaning |
 |---|---|---|
 | `IDLE_MINUTES` | gpu-wake-idle | Suspend after this many idle minutes |
-| `GPU_UTIL_THRESHOLD` | gpu-wake-idle | CUDA utilisation (%) above which the GPU counts as busy |
+| `GPU_UTIL_THRESHOLD` | gpu-wake-idle, gpu-wait | CUDA utilisation (%) above which the GPU counts as busy |
 | `WATCH_PORTS` | gpu-wake-idle | Established connections to these ports keep the host awake |
 | `SSH_PORT` | gpu-wake-idle | SSH sessions keep the host awake |
 | `DESKTOP_USER` | gpu-wake-idle | User whose X11 keyboard and mouse input keeps the host awake |
 | `BUSY_URLS` | gpu-wake-idle | URLs answering `"busy":true` while work is in progress |
 | `CHECKS_DIR` | gpu-wake-idle | Executables that keep the host awake by exiting 0 (default `/etc/gpu-wake/checks.d`) |
 | `SCHEDULE_GRACE_MINUTES` | gpu-wake-idle | Stay awake when a `WakeSystem=true` timer fires within this many minutes (default 10) |
-| `UNLOAD_URLS` | gpu-wake-idle | Requested before suspend so model servers free VRAM (llama-swap: `/unload`) |
+| `UNLOAD_URLS` | gpu-wake-idle, gpu-wait | Requested before suspend, and by `gpu-wait` for a job that needs the memory while the GPU is idle, so model servers free VRAM (llama-swap: `/unload`) |
+| `RELEASE_URLS` | gpu-wait | App `release_path` endpoints (full URLs) `gpu-wait` may POST to for a job that needs their VRAM |
+| `RELEASE_INTERVAL` | gpu-wait | Seconds between release attempts for one waiting job (default 120) |
+| `GPU_CONTROL_TOKEN_FILE` | gpu-wait | Env file with the `GPU_CONTROL_TOKEN=` line for `RELEASE_URLS` (default `~/.config/gpu-wake/control.env`) |
 | `POWER_LIMIT_W` | gpu-wake-power | GPU power limit while awake; empty keeps the driver default |
 | `PAUSE_URL` | gpu-exclusive, gpu-guard | The proxy's admin listener as seen from the host |
 | `EXCLUSIVE_UNITS`, `PAUSE_UPSTREAMS` | gpu-exclusive | User services to stop and upstreams to pause for an exclusive job |
 | `GPU_GUARDS` | gpu-guard | `name:user-unit:need-MiB:upstream,upstream` per app |
-| `STATUS_NEED_MIB`, `STATUS_FREEABLE_UNITS` | gpu-guard | Write a status file saying whether a job of this size could start now |
+| `STATUS_NEED_MIB`, `STATUS_FREEABLE_UNITS` | gpu-guard, gpu-wait | Write a status file saying whether a job of this size could start now; the units' VRAM is releasable for `gpu-wait`, not free |
 | `PROXY_LAN_IP`, `LAN_CIDR`, `PROXY_ONLY_PORTS` | install.sh | With ufw active: only the proxy reaches these ports over the LAN |
