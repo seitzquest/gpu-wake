@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 (2026-12-15)
 
 - `gpu-wait`: queue batch jobs across repositories until enough VRAM and RAM are free. The
   command gets `GPU_WAIT_HELD` and `GPU_WAIT_NAME`; a nested `gpu-wait` on the held lock runs

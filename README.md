@@ -12,6 +12,10 @@ the same LAN, such as a Raspberry Pi, takes the requests. If the GPU host is asl
 with Wake-on-LAN, shows browsers a waiting page, holds API requests until the app is ready, and
 then forwards everything with streaming intact. After a quiet spell, the host suspends again.
 
+![A visitor opens a demo while the GPU host sleeps: the waiting page counts the seconds, the host wakes, and the demo appears](docs/wake.gif)
+
+<sub>The real proxy with a simulated host that takes 8 s to wake and 3 s to start its app.</sub>
+
 ```
 visitor ─▶ front proxy ─▶ gpu-wake-proxy ─┬─ Wake-on-LAN, if asleep ───▶ GPU host
            TLS, routing   always on,      │                              your apps
