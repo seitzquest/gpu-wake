@@ -58,7 +58,7 @@ are refused.
 | `POST /wake` | Wake the host now |
 | `POST /bridge` `mode=on\|public-off\|off` `reason=...` | Kill switch, kept across restarts |
 | `POST /breaker/reset` | Allow public wakes again before the hour is over |
-| `POST /pause` `names=a,b` `paused=true\|false` `reason=...` | Show "GPU in use" for these upstreams; lifts itself after 6 hours |
+| `POST /pause` `names=a,b` `paused=true\|false` `reason=...` | Show "GPU in use" for these upstreams; lifts itself after 6 hours, and does not count while the host sleeps |
 | `POST /release` `name=a` | Call the upstream's `release_path`. Never wakes the host. |
 
 Set `GPU_CONTROL_TOKEN` in `/etc/gpu-wake/control.env` to send it as a bearer token with release

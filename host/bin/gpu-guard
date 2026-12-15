@@ -26,6 +26,10 @@ CONF=${GPU_WAKE_CONF:-/etc/gpu-wake/host.conf}
 STATUS_NEED_MIB=${STATUS_NEED_MIB:-$AGENT_NEED_MIB}  # AGENT_NEED_MIB: the earlier name
 STATUS_FREEABLE_UNITS=${STATUS_FREEABLE_UNITS:-$EXCLUSIVE_UNITS}
 
+# Give the GPU back for a gpu-exclusive that was killed before it could.
+exclusive=$(dirname "$(readlink -f "$0")")/gpu-exclusive
+[[ -x $exclusive ]] && "$exclusive" --recover
+
 [[ -n $GPU_GUARDS || -n $STATUS_NEED_MIB ]] || exit 0
 [[ -n $PAUSE_URL || -z $GPU_GUARDS ]] || { echo "gpu-guard: PAUSE_URL is not set" >&2; exit 0; }
 

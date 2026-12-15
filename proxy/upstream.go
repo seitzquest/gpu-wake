@@ -142,7 +142,7 @@ func (u *Upstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		u.servePage(w, r, "offline.html", "offline", 3600, nil) // kill switch: never touches the host
 		return
 	}
-	if paused, reason := u.pauseState(); paused {
+	if paused, reason := u.busy(); paused {
 		u.servePage(w, r, "busy.html", "gpu in use", 120, map[string]any{"Reason": reason})
 		return
 	}
@@ -243,6 +243,17 @@ func (u *Upstream) pauseState() (bool, string) {
 	return u.paused, u.pausedReason
 }
 
+// busy reports whether visitors should see "GPU in use". A host that is asleep or still waking
+// runs no job, so a pause left from before it slept must not keep visitors from waking it. If
+// the job is still there after the wake, the pause counts again.
+func (u *Upstream) busy() (bool, string) {
+	paused, reason := u.pauseState()
+	if u.machine.KnownAsleep() || u.machine.State() == stateWaking {
+		return false, ""
+	}
+	return paused, reason
+}
+
 func (u *Upstream) setPause(paused bool, reason string) {
 	u.mu.Lock()
 	u.paused, u.pausedReason, u.pausedAt = paused, reason, time.Now()
@@ -261,13 +272,14 @@ func (u *Upstream) serveControl(w http.ResponseWriter, r *http.Request) {
 	switch strings.TrimPrefix(r.URL.Path, controlPrefix) {
 	case "state":
 		// For status badges elsewhere: answered from memory, never contacts the host.
-		paused, _ := u.pauseState()
+		paused, _ := u.busy()
 		writeJSON(w, http.StatusOK, map[string]any{"state": u.machine.State(), "paused": paused})
 	case "status":
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		ready := u.healthy(ctx)
 		cancel()
-		writeJSON(w, http.StatusOK, map[string]any{"ready": ready, "state": u.machine.State()})
+		paused, _ := u.busy()
+		writeJSON(w, http.StatusOK, map[string]any{"ready": ready, "state": u.machine.State(), "paused": paused})
 	case "wake":
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST only", http.StatusMethodNotAllowed)

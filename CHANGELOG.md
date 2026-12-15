@@ -12,6 +12,12 @@
   GPU is idle; `--no-release` opts out. `gpu-wait status` shows `free=` and `releasable=`.
 - `clients/`: `ReleaseGate` (Python and TypeScript) for the release contract, and
   `require_gpu_wait` (Python) for batch jobs.
+- `gpu-exclusive`: give the GPU back even when the script itself is killed. llama-swap sends
+  SIGKILL to a model that takes over 10 seconds to stop; the demos then stayed stopped and paused
+  for hours. Each run now leaves a record, and `gpu-guard` restores the services and lifts the
+  pause when the run that wrote it is gone. This also covers a proxy that could not be reached.
+- Proxy: a pause does not count while the host is asleep, so visitors can wake it.
+- Troubleshooting: stuck pauses and batch jobs.
 
 ## v0.1.0 (2026-11-25)
 

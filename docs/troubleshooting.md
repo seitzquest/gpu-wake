@@ -41,3 +41,14 @@ Setting names vary between board makers.
 | Will not start | `gpu-wake-proxy -check -config /etc/gpu-wake/proxy.json`, then `journalctl -u gpu-wake-proxy`. |
 | State stays `asleep` while the host is up | The proxy pings as an unprivileged user: `sysctl net.ipv4.ping_group_range` must include all groups (the installer sets `0 2147483647`). |
 | Every visitor gets "too many wake requests" | The front proxy is not setting `X-Real-IP`, so all visitors share one address. |
+| "GPU in use" does not go away | `curl -s http://127.0.0.1:9180/status` shows `paused_reason`. On the host, `journalctl -t gpu-exclusive` should show a `released` for every `took the GPU`, and `systemctl --user status gpu-guard.timer` must be active: it finishes the job for a killed `gpu-exclusive`. To lift a pause by hand: `curl -d names=app -d paused=false http://127.0.0.1:9180/pause`. |
+| A changed `proxy.json` has no effect | The proxy reads it only at startup: `sudo systemctl restart gpu-wake-proxy`. |
+
+## Batch jobs
+
+| Symptom | Check |
+|---|---|
+| `gpu-wait` keeps waiting | `gpu-wait status` shows who holds the lock, the free and releasable memory and the queue. |
+| Two users' jobs run at the same time | The default lock is in each user's home. Set the same `GPU_WAIT_LOCK` for both. |
+| `gpu-wait` exits with 124 | `--timeout` passed; the message says whether it was waiting for the lock or for memory. |
+| `gpu-exclusive` exits with 75 | `EXCLUSIVE_NEED_MIB` would not fit even with `EXCLUSIVE_UNITS` stopped: something else holds the GPU. |

@@ -6,7 +6,16 @@
 # Before the command starts, the proxy pauses the listed upstreams (visitors see "GPU in use")
 # and the listed user services stop, so their VRAM is free. When the command exits (llama-swap
 # unloads the model after its ttl, or sends SIGTERM), the services start again and the pause
-# lifts. Settings in host.conf:
+# lifts.
+#
+#   gpu-exclusive --recover    finish the job for a gpu-exclusive that was killed
+#
+# A launcher may SIGKILL this script (llama-swap does when a model takes over 10 s to stop), and
+# then nothing here can clean up. So each run leaves a record while it holds the GPU, and
+# gpu-guard calls --recover every 20 s: if the script that wrote a record is gone, its leftover
+# command is stopped, the services start again and the pause lifts.
+#
+# Settings in host.conf:
 #   EXCLUSIVE_UNITS     user services to stop (space separated)
 #   PAUSE_URL           the proxy's admin listener, reachable from this host
 #   PAUSE_UPSTREAMS     proxy upstreams to pause (comma separated)
@@ -22,19 +31,67 @@ CONF=${GPU_WAKE_CONF:-/etc/gpu-wake/host.conf}
 [[ -r $CONF ]] && . "$CONF"
 # The caller's EXCLUSIVE_NEED_MIB (e.g. set per model in llama-swap) wins over host.conf.
 [[ -n $_need ]] && EXCLUSIVE_NEED_MIB=$_need
-(( $# )) || { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+(( $# )) || { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 
 log() { logger -t gpu-exclusive -- "$*"; echo "gpu-exclusive: $*" >&2; }
 pause() {
   [[ -z $PAUSE_URL || -z $PAUSE_UPSTREAMS ]] && return 0
   curl -fsS -m 8 -H 'Accept: application/json' --data-urlencode "names=$PAUSE_UPSTREAMS" \
     --data-urlencode "paused=$1" --data-urlencode "reason=GPU in use ($(basename "$2"))" \
-    "$PAUSE_URL/pause" >/dev/null 2>&1 || log "could not reach the proxy to set paused=$1"
+    "$PAUSE_URL/pause" >/dev/null 2>&1 || { log "could not reach the proxy to set paused=$1"; return 1; }
 }
+
+# One record per run: the script's pid and start time, then the command's. Start times tell a
+# process from a later one that got the same pid. Kept on disk, so a crash of the host counts too.
+HOLDS=${GPU_EXCLUSIVE_STATE:-$HOME/.local/state/gpu-exclusive}
+started() {  # start time of a pid (boot id and clock ticks); empty when it is gone or a zombie
+  local stat
+  { stat=$(<"/proc/$1/stat"); } 2>/dev/null || return 0
+  stat=${stat##*) }   # the name in parentheses may contain spaces
+  # shellcheck disable=SC2086
+  set -- $stat
+  [[ $1 == Z ]] || echo "$(</proc/sys/kernel/random/boot_id):${20}"
+}
+record() {  # child-pid (0 before the command runs)
+  printf '%s %s %s %s\n' "$$" "$(started $$)" "$1" "$(started "$1")" >"$HOLDS/$$.tmp"
+  mv "$HOLDS/$$.tmp" "$HOLDS/$$.hold"
+}
+alive() { [[ -n $2 && $(started "$1") == "$2" ]]; }
+
+recover() {
+  local f pid start child cstart others dead=()
+  mkdir -p "$HOLDS"
+  exec 9>"$HOLDS/lock"; flock 9   # no new run may take the GPU halfway through
+  others=0
+  for f in "$HOLDS"/*.hold; do
+    [[ -e $f ]] || continue
+    read -r pid start child cstart <"$f"
+    if alive "$pid" "$start"; then others=1; continue; fi
+    if alive "$child" "$cstart"; then
+      # Ask once, then insist at the next call. The GPU is not free before it is gone.
+      if [[ -e $f.term ]]; then kill -KILL "$child" 2>/dev/null; log "killed the leftover command (pid $child)"
+      else : >"$f.term"; kill -TERM "$child" 2>/dev/null; log "stopping the leftover command (pid $child)"; fi
+      others=1; continue
+    fi
+    dead+=("$f")
+  done
+  (( ${#dead[@]} )) || return 0
+  # Another run holds the GPU now and gives it back itself; otherwise do it here.
+  if (( ! others )); then
+    # shellcheck disable=SC2086
+    [[ -z $EXCLUSIVE_UNITS ]] || systemctl --user start --no-block $EXCLUSIVE_UNITS || log "could not restart $EXCLUSIVE_UNITS"
+    pause false "a killed job" || return 0   # proxy not reachable: the records stay, so try again
+    log "released the GPU (gpu-exclusive was killed before it could)"
+  fi
+  for f in "${dead[@]}"; do rm -f "$f" "$f.term"; done
+}
+[[ $1 == --recover ]] && { recover; exit 0; }
+
 restore() {
   # shellcheck disable=SC2086
   [[ -z $EXCLUSIVE_UNITS ]] || systemctl --user start $EXCLUSIVE_UNITS || log "could not restart $EXCLUSIVE_UNITS"
-  pause false "$1"
+  # Without the proxy's answer the record stays, and --recover lifts the pause later.
+  pause false "$1" && rm -f "$HOLDS/$$.hold"
   log "released the GPU ($1 exited)"
 }
 
@@ -56,14 +113,19 @@ if [[ ${EXCLUSIVE_NEED_MIB:-0} -gt 0 ]]; then
   fi
 fi
 
+mkdir -p "$HOLDS"
+exec 9>"$HOLDS/lock"; flock 9
+record 0
 pause true "$1"
 # shellcheck disable=SC2086
 [[ -z $EXCLUSIVE_UNITS ]] || systemctl --user stop $EXCLUSIVE_UNITS
 log "took the GPU for $1${EXCLUSIVE_UNITS:+ (stopped $EXCLUSIVE_UNITS)}"
 
-"$@" &
+"$@" 9>&- &
 child=$!
 trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
+record "$child"
+exec 9>&-
 wait "$child"; rc=$?
 wait "$child" 2>/dev/null   # after a signal, wait for the child to finish exiting
 restore "$1"

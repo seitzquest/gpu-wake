@@ -31,6 +31,9 @@
     try {
       const j = await (await fetch("/__gpu_wake/status", {cache: "no-store"})).json();
       if (j.ready) { status.textContent = "ready"; location.reload(); return; }
+      // Still paused a while after the wake: a job really has the GPU. Earlier, the host may
+      // only not have lifted an old pause yet.
+      if (j.paused && s >= 45) { location.reload(); return; }
       status.textContent = (j.state === "awake" ? "starting the app · " : "waking · ") + s + " s";
     } catch { status.textContent = "waking · " + s + " s"; }
     if (s > timeout) {

@@ -135,6 +135,11 @@ when someone starts them without `gpu-wait`.
    `EXCLUSIVE_UNITS`.
 3. When the command exits, it starts the services again and lifts the pause.
 
+If `gpu-exclusive` itself is killed, step 3 falls to `gpu-guard`, which checks every 20 seconds:
+it stops a command left running, starts the services and lifts the pause. This matters with
+llama-swap, which sends SIGKILL when a model takes longer than 10 seconds to stop. Keep the
+`gpu-guard` timer enabled even if you set no `GPU_GUARDS`.
+
 As a llama-swap model command:
 
 ```yaml

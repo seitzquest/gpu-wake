@@ -272,6 +272,37 @@ func TestPauseShowsBusy(t *testing.T) {
 	}
 }
 
+// A pause left behind when the host went to sleep must not stop visitors from waking it.
+func TestPauseDoesNotBlockWakingASleepingHost(t *testing.T) {
+	host := newFakeHost(t, nil)
+	p := newTestProxy(t, host, UpstreamConfig{Name: "app"})
+	u := p.ups["app"]
+	u.setPause(true, "training")
+	if w := do(u, "GET", "/", browser, "203.0.113.1"); !strings.Contains(w.Body.String(), "Waking the GPU") {
+		t.Fatal("a paused upstream on a sleeping host should show the waiting page")
+	}
+	if host.packets.Load() != 0 {
+		t.Fatal("the GET woke the host")
+	}
+	if w := do(u, "POST", "/__gpu_wake/wake", "application/json", "203.0.113.1"); w.Code != http.StatusAccepted {
+		t.Fatalf("wake: %d", w.Code)
+	}
+	for range 50 {
+		if p.m.State() == stateAwake {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// The job is still there after the wake, so the pause counts again.
+	if w := do(u, "GET", "/", browser, "203.0.113.1"); !strings.Contains(w.Body.String(), "GPU in use") {
+		t.Fatal("no busy page after the wake")
+	}
+	u.setPause(false, "")
+	if w := do(u, "GET", "/", browser, "203.0.113.1"); w.Code != 200 {
+		t.Fatalf("after the pause lifted: %d", w.Code)
+	}
+}
+
 func TestMaxInflight(t *testing.T) {
 	release := make(chan struct{})
 	host := newFakeHost(t, func(w http.ResponseWriter, r *http.Request) {
